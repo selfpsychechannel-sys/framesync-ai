@@ -1,9 +1,11 @@
-from fastapi import FastAPI, UploadFile, File
+from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 import fitz
 import os
+import re
+import tempfile
 
-app = FastAPI()
+app = FastAPI(title="FrameSync AI")
 
 app.add_middleware(
     CORSMiddleware,
@@ -14,29 +16,84 @@ app.add_middleware(
 
 @app.get("/")
 def home():
-    return {"message": "FrameSync AI Backend is running!"}
+    return {
+        "message": "FrameSync AI Backend is running!",
+        "status": "success"
+    }
 
 @app.post("/upload")
 async def upload_files(
     pdf: UploadFile = File(...),
     audio: UploadFile = File(...)
 ):
-    pdf_path = "uploaded.pdf"
-    audio_path = "uploaded_audio"
+    if not pdf.filename.lower().endswith(".pdf"):
+        raise HTTPException(400, "Please upload a PDF file")
 
-    with open(pdf_path, "wb") as f:
-        f.write(await pdf.read())
+    if not audio.filename:
+        raise HTTPException(400, "Please upload an audio file")
 
-    with open(audio_path, "wb") as f:
-        f.write(await audio.read())
+    pdf_data = await pdf.read()
+    audio_data = await audio.read()
 
-    document = fitz.open(pdf_path)
-    extracted_text = ""
+    if not pdf_data or not audio_data:
+        raise HTTPException(400, "Uploaded file is empty")
 
-    for page in document:
-        extracted_text += page.get_text()
+    if len(pdf_data) > 30 * 1024 * 1024:
+        raise HTTPException(413, "PDF is too large")
 
-    return {
-        "message": "Files uploaded successfully!",
-        "pdf_text": extracted_text
-    }
+    if len(audio_data) > 100 * 1024 * 1024:
+        raise HTTPException(413, "Audio is too large")
+
+    try:
+        document = fitz.open(
+            stream=pdf_data,
+            filetype="pdf"
+        )
+
+        extracted_text = "\n".join(
+            page.get_text() for page in document
+        )
+
+        document.close()
+
+        if not extracted_text.strip():
+            raise HTTPException(
+                422,
+                "No readable text found in PDF"
+            )
+
+        lines = [
+            line.strip()
+            for line in extracted_text.splitlines()
+            if line.strip()
+        ]
+
+        prompts = [
+            line for line in lines
+            if re.search(
+                r"image prompt|image from|prompt:",
+                line,
+                re.IGNORECASE
+            )
+        ]
+
+        return {
+            "message": "Files uploaded successfully!",
+            "pdf_name": pdf.filename,
+            "audio_name": audio.filename,
+            "pdf_text": extracted_text,
+            "total_pages": len(document) if not document.is_closed else 0,
+            "total_lines": len(lines),
+            "detected_prompts": prompts,
+            "audio_size_bytes": len(audio_data),
+            "processing_status": "uploaded"
+        }
+
+    except HTTPException:
+        raise
+    except Exception as error:
+        raise HTTPException(
+            500,
+            "File processing failed: " + str(error)
+        )
+        
